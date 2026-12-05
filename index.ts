@@ -1,65 +1,33 @@
 #!/usr/bin/env bun
 
-const OUIs_LINK =
+import { hostAddresses, parseCidr } from "./cidr.ts";
+
+const OUI_URL =
   "https://raw.githubusercontent.com/nmap/nmap/refs/heads/master/nmap-mac-prefixes";
 const IS_WINDOWS = process.platform === "win32";
-const MANUFACTURERS = await fetchManufacturers();
-const CIDR = process.argv[2];
-
-if (!CIDR) {
-  console.error("Usage: bun run index.ts <CIDR>");
-  process.exit(1);
-}
-
-// Generate IP list from CIDR
-function* generateIPs() {
-  const [baseIp, prefix] = CIDR.split("/");
-  const mask = parseInt(prefix || "24", 10);
-  const ipParts = baseIp.split(".").map(Number);
-  if (ipParts.length < 4) {
-    console.error("IP address not valid");
-    process.exit(1);
-  }
-  // Calculate the starting IP as a 32-bit integer
-  const start =
-    (ipParts[0] << 24) | (ipParts[1] << 16) | (ipParts[2] << 8) | ipParts[3];
-
-  // Use bit shift for faster calculation of max IPs
-  const max = 1 << (32 - mask);
-
-  for (let i = 1; i < max - 1; i++) {
-    const ip = start + i;
-    // Break down the 32-bit IP into octets and format as a string
-    const a = (ip >>> 24) & 0xff;
-    const b = (ip >>> 16) & 0xff;
-    const c = (ip >>> 8) & 0xff;
-    const d = ip & 0xff;
-    yield `${a}.${b}.${c}.${d}`;
-  }
-}
+const CONCURRENCY = 50;
 
 async function fetchManufacturers() {
+  const manufacturers = new Map<string, string>();
   try {
-    const resp = await (await Bun.fetch(OUIs_LINK)).text();
-    const lines = resp.split("\n");
-    const result_object: Map<string, string> = new Map();
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (line.startsWith("#") || !line.trim()) continue;
-      const [oui, ...manufacturer] = line.split(" ");
-      if (!oui || !manufacturer) continue;
-      result_object.set(oui, manufacturer.join(" "));
+    const response = await fetch(OUI_URL, { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+    const text = await response.text();
+    for (const line of text.split("\n")) {
+      const entry = /^([0-9a-f]{6})\s+(.+)$/i.exec(line.trim());
+      if (entry) manufacturers.set(entry[1].toUpperCase(), entry[2]);
     }
-    return result_object;
-  } catch (e) {
-    console.error(`Error when fetching OUIs\n${e}`);
-    process.exit(1);
+    if (!manufacturers.size) throw new Error("empty manufacturer database");
+  } catch (error) {
+    console.error(`Could not load MAC manufacturers (${error}). Continuing without vendor names.`);
   }
+  return manufacturers;
 }
 
-async function getManufacturer(mac: string) {
+function getManufacturer(mac: string, manufacturers: Map<string, string>) {
   const oui = mac.replace(/:/g, "").slice(0, 6).toUpperCase();
-  return MANUFACTURERS.get(oui) || "Unknown";
+  return manufacturers.get(oui) ?? "Unknown";
 }
 
 async function pingIP(ip: string) {
@@ -76,54 +44,61 @@ async function pingIP(ip: string) {
 
 async function getMAC(ip: string) {
   try {
-    let matches: string[] = [];
-    const arp_cmd = IS_WINDOWS ? ["arp", "-a", ip] : ["arp", "-n", ip];
-    const proc = Bun.spawn(arp_cmd, {
+    const command = IS_WINDOWS ? ["arp", "-a", ip] : ["arp", "-n", ip];
+    const proc = Bun.spawn(command, {
       stdout: "pipe",
       stderr: "ignore",
     });
     const output = await new Response(proc.stdout).text();
-    const exit_code = await proc.exited;
-    if (exit_code !== 0) return "Not Found";
+    if ((await proc.exited) !== 0) return "Not Found";
 
-    if (IS_WINDOWS) {
-      matches =
-        new RegExp(
-          `${ip.replace(
-            /\./g,
-            "\\."
-          )}\\s+(\\w{2}[-:]\\w{2}[-:]\\w{2}[-:]\\w{2}[-:]\\w{2}[-:]\\w{2})`,
-          "i"
-        ).exec(output) || [];
-    } else {
-      matches = new RegExp(/at\s+([0-9a-fA-F:]+)\s+on/g).exec(output) || [];
-    }
-    const mac = matches?.length ? matches[1].replace(/-/g, ":") : "Not Found";
-    return mac;
+    const address = ip.replace(/\./g, "\\.");
+    const mac = "((?:[\\da-f]{1,2}[:-]){5}[\\da-f]{1,2})";
+    const tableRow = new RegExp(`^\\s*${address}\\s+(?:ether\\s+)?${mac}(?:\\s|$)`, "im");
+    const bsdRow = new RegExp(`\\(${address}\\)\\s+at\\s+${mac}\\s+on\\b`, "i");
+    const match = tableRow.exec(output) ?? bsdRow.exec(output);
+    if (!match) return "Not Found";
+
+    return match[1].split(/[:-]/).map((octet) => octet.padStart(2, "0")).join(":");
   } catch {
     return "Error";
   }
 }
 
-async function main() {
-  const IPs = [...generateIPs()];
-  const CONCURRENCY = 50;
-  console.log(`Scanning ${IPs.length} IP addresses...`);
-  console.log(`IP Address\tMAC Address\t\tManufacturer`);
+async function main(cidr: string) {
+  const range = parseCidr(cidr);
+  const manufacturers = await fetchManufacturers();
+  console.log(`Scanning ${range.count} IP addresses...`);
+  console.log("IP Address\tMAC Address\t\tManufacturer");
 
-  for (let i = 0; i < IPs.length; i += CONCURRENCY) {
-    const batch = IPs.slice(i, i + CONCURRENCY);
-    await Promise.all(
-      batch.map(async (ip) => {
-        const up = await pingIP(ip);
-        if (up) {
-          const mac = await getMAC(ip);
-          const manufacturer = await getManufacturer(mac);
-          console.log(`${ip}\t${mac}\t${manufacturer}`);
-        }
-      })
-    );
+  async function scan(ip: string) {
+    if (await pingIP(ip)) {
+      const mac = await getMAC(ip);
+      const manufacturer = getManufacturer(mac, manufacturers);
+      console.log(`${ip}\t${mac}\t${manufacturer}`);
+    }
   }
+
+  const batch: string[] = [];
+  for (const ip of hostAddresses(range)) {
+    batch.push(ip);
+    if (batch.length === CONCURRENCY) {
+      await Promise.all(batch.map(scan));
+      batch.length = 0;
+    }
+  }
+  await Promise.all(batch.map(scan));
 }
 
-main();
+const cidr = process.argv[2];
+if (!cidr) {
+  console.error("Usage: localnet <IPv4[/prefix]>");
+  process.exitCode = 1;
+} else {
+  try {
+    await main(cidr);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  }
+}
